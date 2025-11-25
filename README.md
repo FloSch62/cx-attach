@@ -5,7 +5,7 @@
 </p>
 
 `cx-attach` turns a compact simulation spec into the full set of
-`SimNode`, `SimLink`, and edge `TopoLink` resources that EDA expects. When no
+`SimNode` and `SimLink` resources that EDA expects. When no
 spec is provided, it derives the necessary attachments directly from
 `VirtualNetwork` and `Interface` resources (macvrfs / ipvrfs, selectors,
 auto-assigned IP pools). It renders the manifests locally, applies them
@@ -64,9 +64,9 @@ with `uv run`:
 ```bash
 uv run cx_attach apply --debug                 # auto-generate from VirtualNetwork/Interface resources
 uv run cx_attach apply --spec examples/demo_sim2.yaml
-uv run cx_attach apply --spec examples/demo_sim2.yaml --emit-crds /tmp/sim.yaml
 uv run cx_attach remove                       # auto-generate matching removal bundle
 uv run cx_attach remove --spec examples/demo_sim2.yaml
+uv run cx_attach create_crds --spec examples/demo_sim2.yaml --emit-crds /tmp/sim.yaml
 ```
 
 ### Common options
@@ -74,25 +74,35 @@ uv run cx_attach remove --spec examples/demo_sim2.yaml
 | Option | Required | Default | Description |
 |--------|----------|---------|-------------|
 | `--spec`, `-s` | No | auto | Path to the simplified simulation spec; omit to synthesise from `VirtualNetwork` / `Interface` |
-| `--emit-crds` | No | temp file | Persist the rendered CRDs to a path for inspection |
-| `--topology-namespace`, `-n` | No | `eda` | Namespace for `SimNode`/`SimLink`/`TopoLink` resources (`TOPO_NS`) |
+| `--topology-namespace`, `-n` | No | `eda` | Namespace for `SimNode`/`SimLink` resources (`TOPO_NS`) |
 | `--core-namespace`, `-c` | No | `eda-system` | Namespace containing the simulation pods (`CORE_NS`) |
 | `--debug` | No | `False` | Print the generated YAML, ETC dry-run output, and extra `kubectl` dumps |
 
 The environment variables `TOPO_NS` and `CORE_NS` provide the same overrides as
-the matching options.
+the matching options. `create_crds` only uses `--spec`, `--topology-namespace`,
+`--emit-crds`, and `--debug` because it never touches the simulation pods.
 
 ### `apply`
 
-1. Renders `SimNode`, `SimLink`, and `TopoLink` manifests into a single
-   multi-document YAML (written to `/tmp/cx-attach-*.yaml` unless `--emit-crds`
-   is provided).
+1. Renders `SimNode` and `SimLink` manifests into a single multi-document YAML
+   (written to `/tmp/cx-attach-*.yaml`).
 2. Executes `etc apply -f <file> --dry-run` and aborts if validation fails.
 3. Executes `etc apply -f <file>` and reports the created/updated resources.
 4. Waits for every simulation pod and configures VLAN/IP data via `kubectl
    exec`.
 5. When `--debug` is set, prints the manifest, ETC output, and
    `kubectl get simnodes/simlinks` snapshots.
+
+### `create_crds`
+
+1. Loads the provided simulation spec or auto-generates one from
+   `VirtualNetwork` / `Interface` resources.
+2. Renders the `SimNode`/`SimLink` manifest locally without talking to ETC.
+3. Writes the YAML bundle to the path passed via `--emit-crds` (or a temp file)
+   and prints a short resource summary.
+
+Use this command when you only need the manifests (for reviews or GitOps). It
+accepts `--spec`, `--topology-namespace`, `--emit-crds`, and `--debug`.
 
 ### `remove`
 
@@ -140,8 +150,7 @@ override that is also applied during the post-configuration step. When no spec
 is supplied, the CLI gathers VLAN selectors from `VirtualNetwork` resources,
 matches them against `Interface` labels, and allocates IPs from the corresponding
 IRB pools. Multiple VLANs per leaf interface are rendered as individual
-`SimLink`/`TopoLink` documents referencing the same simulation node (e.g.
-`server1`).
+`SimLink` documents referencing the same simulation node (e.g. `server1`).
 
 ### Auto-generated specs
 
@@ -154,10 +163,10 @@ Running `cx_attach apply` without `--spec` inspects the target namespace for
   leaf interface (skipping the gateway).
 - Every unique fabric interface maps to a single simulation node (`server1`,
   `server2`, …), even if multiple VLANs land on it. The VLANs become separate
-  `SimLink` / `TopoLink` attachments referencing the same node.
+  `SimLink` attachments referencing the same node.
 
 The auto-generated spec is fed straight into ETC; pass `--debug` to inspect the
-rendered YAML or `--emit-crds` to persist it.
+rendered YAML or use `cx_attach create_crds --emit-crds <path>` to persist it.
 
 ## Typical workflow
 
@@ -175,7 +184,6 @@ rendered YAML or `--emit-crds` to persist it.
 ```bash
 kubectl -n "$TOPO_NS" get simnodes -o wide
 kubectl -n "$TOPO_NS" get simlinks -o yaml
-kubectl -n "$TOPO_NS" get topolinks -l eda.nokia.com/simtopology=true -o yaml
 kubectl -n "$CORE_NS" get pods -l cx-pod-name
 ```
 

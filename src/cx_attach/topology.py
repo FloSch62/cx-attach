@@ -230,53 +230,6 @@ def _render_simlink(
     }
 
 
-def _render_topolink(*, attachment: AttachmentSpec, namespace: str) -> dict[str, object]:
-    link_name = "-".join(
-        (
-            _slugify(attachment.fabric_node),
-            _slugify(attachment.fabric_interface),
-            _slugify(attachment.sim_node),
-        )
-    )
-
-    local_interface_resource = (
-        f"{_slugify(attachment.fabric_node)}-{_slugify(attachment.fabric_interface)}"
-    )
-    remote_interface_resource = (
-        f"{_slugify(attachment.sim_node)}-{_slugify(attachment.sim_interface)}"
-    )
-
-    return {
-        "apiVersion": "core.eda.nokia.com/v1",
-        "kind": "TopoLink",
-        "metadata": {
-            "name": link_name,
-            "namespace": namespace,
-            "labels": {
-                "eda.nokia.com/role": "edge",
-                "eda.nokia.com/simtopology": "true",
-            },
-        },
-        "spec": {
-            "links": [
-                {
-                    "type": "edge",
-                    "local": {
-                        "node": attachment.fabric_node,
-                        "interface": attachment.fabric_interface,
-                        "interfaceResource": local_interface_resource,
-                    },
-                    "remote": {
-                        "node": attachment.sim_node,
-                        "interface": attachment.sim_interface,
-                        "interfaceResource": remote_interface_resource,
-                    },
-                }
-            ],
-        },
-    }
-
-
 def _merge_node_configs(*config_sets: Iterable[NodeInterfaceConfig]) -> list[NodeInterfaceConfig]:
     merged: dict[tuple[str, str, str | None, str], NodeInterfaceConfig] = {}
     for configs in config_sets:
@@ -317,23 +270,6 @@ def _render_bundle(spec: SimulationSpec, *, namespace: str) -> RenderedBundle:
             ResourceSummary(kind="SimLink", name=simlink_manifest["metadata"]["name"])
         )
 
-    seen_topo_pairs: set[tuple[str, str, str, str]] = set()
-
-    for attachment in spec.attachments:
-        pair = (
-            attachment.fabric_node,
-            attachment.fabric_interface,
-            attachment.sim_node,
-            attachment.sim_interface,
-        )
-        if pair not in seen_topo_pairs:
-            seen_topo_pairs.add(pair)
-            topolink_manifest = _render_topolink(attachment=attachment, namespace=namespace)
-            documents.append(yaml.safe_dump(topolink_manifest, sort_keys=False).rstrip())
-            summaries.append(
-                ResourceSummary(kind="TopoLink", name=topolink_manifest["metadata"]["name"])
-            )
-
         if attachment.ip_address:
             attachment_node_configs.append(
                 NodeInterfaceConfig(
@@ -355,6 +291,24 @@ def _render_bundle(spec: SimulationSpec, *, namespace: str) -> RenderedBundle:
         node_configs=node_configs,
         sim_nodes=sim_nodes,
     )
+
+
+def _load_simulation_spec(
+    *,
+    sim_spec_file: Path | None,
+    raw_spec: Mapping[str, Any] | None,
+    auto_message: str,
+) -> SimulationSpec:
+    if sim_spec_file is not None:
+        typer.echo(f"Loading simulation spec from {sim_spec_file}")
+        data = read_yaml(sim_spec_file)
+    elif raw_spec is not None:
+        typer.echo(auto_message)
+        data = raw_spec
+    else:  # pragma: no cover - defensive guard
+        raise SpecError("Simulation spec is required")
+
+    return parse_simulation_spec(data)
 
 
 def _write_manifest(text: str, *, target: Path | None) -> Path:
@@ -551,7 +505,6 @@ def _verify_cleanup(namespace: str, summaries: Iterable[ResourceSummary]) -> Non
     kind_to_resource = {
         "SimNode": "simnode",
         "SimLink": "simlink",
-        "TopoLink": "topolink",
     }
 
     lingering: list[str] = []
@@ -578,25 +531,20 @@ def apply_simulation(
     raw_spec: Mapping[str, Any] | None,
     topo_ns: str,
     core_ns: str,
-    emit_crds: Path | None,
     debug: bool,
 ) -> None:
-    if sim_spec_file is not None:
-        typer.echo(f"Loading simulation spec from {sim_spec_file}")
-        raw_spec = read_yaml(sim_spec_file)
-    elif raw_spec is not None:
-        typer.echo("Using auto-generated simulation spec")
-    else:  # pragma: no cover - defensive guard
-        raise SpecError("Simulation spec is required")
-
-    simulation_spec = parse_simulation_spec(raw_spec)
+    simulation_spec = _load_simulation_spec(
+        sim_spec_file=sim_spec_file,
+        raw_spec=raw_spec,
+        auto_message="Using auto-generated simulation spec",
+    )
     bundle = _render_bundle(simulation_spec, namespace=topo_ns)
 
     if debug:
         typer.echo("Debug: generated simulation manifest")
         typer.echo(bundle.manifest_text.rstrip())
 
-    manifest_path = _write_manifest(bundle.manifest_text, target=emit_crds)
+    manifest_path = _write_manifest(bundle.manifest_text, target=None)
     typer.echo(f"Applying simulation bundle with ETC using {manifest_path}")
     try:
         typer.echo("Running etc apply --dry-run")
@@ -604,8 +552,7 @@ def apply_simulation(
         typer.echo("Running etc apply")
         _run_etc(("etc", "apply", "-f", str(manifest_path)), debug=debug)
     finally:
-        if emit_crds is None:
-            manifest_path.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
 
     grouped = _group_summaries(bundle.summaries)
     typer.echo("Updated resources:")
@@ -637,14 +584,11 @@ def remove_simulation(
     debug: bool,
 ) -> None:
     del core_ns  # core namespace is unused during deletion but kept for CLI symmetry.
-    if sim_spec_file is not None:
-        typer.echo(f"Loading simulation spec from {sim_spec_file}")
-        raw_spec = read_yaml(sim_spec_file)
-    elif raw_spec is not None:
-        typer.echo("Using auto-generated simulation spec for deletion")
-    else:  # pragma: no cover - defensive guard
-        raise SpecError("Simulation spec is required")
-    simulation_spec = parse_simulation_spec(raw_spec)
+    simulation_spec = _load_simulation_spec(
+        sim_spec_file=sim_spec_file,
+        raw_spec=raw_spec,
+        auto_message="Using auto-generated simulation spec for deletion",
+    )
     bundle = _render_bundle(simulation_spec, namespace=topo_ns)
 
     if debug:
@@ -667,7 +611,38 @@ def remove_simulation(
     _verify_cleanup(topo_ns, bundle.summaries)
 
 
+def create_simulation_crds(
+    *,
+    sim_spec_file: Path | None,
+    raw_spec: Mapping[str, Any] | None,
+    topo_ns: str,
+    output_path: Path | None,
+    debug: bool,
+) -> Path:
+    simulation_spec = _load_simulation_spec(
+        sim_spec_file=sim_spec_file,
+        raw_spec=raw_spec,
+        auto_message="Using auto-generated simulation spec for manifest export",
+    )
+    bundle = _render_bundle(simulation_spec, namespace=topo_ns)
+
+    if debug:
+        typer.echo("Debug: generated simulation manifest")
+        typer.echo(bundle.manifest_text.rstrip())
+
+    manifest_path = _write_manifest(bundle.manifest_text, target=output_path)
+    typer.echo(f"Simulation manifest written to {manifest_path}")
+
+    grouped = _group_summaries(bundle.summaries)
+    typer.echo("Bundle contains:")
+    for kind, names in grouped.items():
+        typer.echo(f"  {kind}: {', '.join(names)}")
+
+    return manifest_path
+
+
 __all__ = [
     "apply_simulation",
+    "create_simulation_crds",
     "remove_simulation",
 ]

@@ -156,16 +156,9 @@ def test_rendered_bundle_uses_unique_names(mock_cluster_state):
     bundle = topology._render_bundle(simulation_spec, namespace="eda")
 
     simlink_names = [summary.name for summary in bundle.summaries if summary.kind == "SimLink"]
-    topolink_names = [summary.name for summary in bundle.summaries if summary.kind == "TopoLink"]
 
     assert len(simlink_names) == len(set(simlink_names))
-    assert len(topolink_names) == len(set(topolink_names))
-
-    unique_pairs = {
-        (att.fabric_node, att.fabric_interface, att.sim_node, att.sim_interface)
-        for att in simulation_spec.attachments
-    }
-    assert len(topolink_names) == len(unique_pairs)
+    assert len(simlink_names) == len(simulation_spec.attachments)
 
 
 def test_bundle_contains_vlan_ip_configs(mock_cluster_state):

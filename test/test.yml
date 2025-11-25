@@ -1,0 +1,47 @@
+apiVersion: core.eda.nokia.com/v1
+kind: SimNode
+metadata:
+  name: client1
+  namespace: eda
+  labels:
+    eda.nokia.com/simtopology: "true"
+spec:
+  containerImage: ghcr.io/hellt/network-multitool
+  operatingSystem: linux
+  dhcp: {}
+  port: 57400
+  serialNumberPath: ""
+  versionPath: ""
+---
+apiVersion: core.eda.nokia.com/v1
+kind: SimNode
+metadata:
+  name: leaf1a
+  namespace: eda
+  labels:
+    eda.nokia.com/simtopology: "true"
+spec:
+  containerImage: registry.srlinux.dev/pub/arista_ceos:4.33.2F
+  operatingSystem: linux
+  dhcp: {}
+  port: 57400
+  serialNumberPath: ""
+  versionPath: ""
+---
+apiVersion: core.eda.nokia.com/v1
+kind: SimLink
+metadata:
+  name: leaf1a-eth1-1-client1
+  namespace: eda
+  labels:
+    eda.nokia.com/simtopology: "true"
+spec:
+  links:
+    - local:
+        node: leaf1a
+        interface: eth1
+        interfaceResource: leaf1a-eth1-1
+      sim:
+        node: client1
+        interface: eth1
+        interfaceResource: client-eth1-1
