@@ -45,6 +45,10 @@ uv run cx-attach create-crds --spec examples/demo_sim2.yaml --output sim.yaml
 uv run cx-attach remove --spec examples/demo_sim2.yaml
 uv run cx-attach remove  # auto-discovery mode
 
+# Run end-to-end ping tests between servers
+uv run cx-attach ping
+uv run cx-attach ping -n my-namespace --debug
+
 # Use a custom namespace (default is 'eda')
 uv run cx-attach apply -n my-namespace
 uv run cx-attach create-crds -n my-namespace --output sim.yaml
@@ -97,6 +101,43 @@ uv run cx-attach remove [OPTIONS]
 | `--topology-namespace`, `-n` | `eda` | Namespace for CRDs |
 | `--core-namespace`, `-c` | `eda-system` | Namespace for simulation pods |
 | `--debug` | `false` | Verbose output |
+
+### `ping`
+
+Runs end-to-end ping tests between simulation servers to verify connectivity.
+
+```bash
+uv run cx-attach ping [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--topology-namespace`, `-n` | `eda` | Namespace containing simulation resources |
+| `--core-namespace`, `-c` | `eda-system` | Namespace hosting simulation pods |
+| `--debug` | `false` | Verbose output showing discovered interfaces |
+
+The command:
+1. Discovers all simulation server pods in the namespace
+2. Detects configured interfaces and their IPs (VLAN subinterfaces and untagged)
+3. Groups servers by subnet
+4. Runs ping tests between servers on the same subnet
+5. Reports pass/fail with packet loss and average RTT
+
+Example output:
+```
+Testing subnet 10.20.1.0/24:
+  server1 (10.20.1.1) -> server5 (10.20.1.2) (VLAN 201)
+    [PASS] 3/3 packets, 3.06ms avg
+
+Testing subnet 192.168.0.0/24:
+  server2 (192.168.0.1) -> server4 (192.168.0.2)
+    [PASS] 3/3 packets, 2.22ms avg
+
+==================================================
+All 6 ping tests PASSED
+```
+
+Exit code is `1` if any test fails, making it suitable for CI/CD pipelines.
 
 ## Simulation Spec Format
 

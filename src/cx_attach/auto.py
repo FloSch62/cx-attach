@@ -90,6 +90,16 @@ def _mac_vlan_allocator(vlan_id: str) -> Iterator[str] | None:
     return _generator()
 
 
+# Network used for untagged bridge interfaces (macvrf without VLAN)
+UNTAGGED_NETWORK = IPv4Network("192.168.0.0/24")
+
+
+def _untagged_allocator() -> Iterator[str]:
+    """Generate IP addresses for untagged bridge interfaces."""
+    for host in UNTAGGED_NETWORK.hosts():
+        yield f"{host}/{UNTAGGED_NETWORK.prefixlen}"
+
+
 def _load_resource_items(namespace: str, resource: str) -> list[dict[str, Any]]:
     try:
         payload = run_command(
@@ -262,6 +272,66 @@ def _gather_vlan_definitions(vn: dict[str, Any]) -> list[VlanDefinition]:
     return definitions
 
 
+@dataclass(frozen=True)
+class BridgeInterfaceDefinition:
+    """Definition extracted from a VirtualNetwork bridgeInterface."""
+
+    virtual_network: str
+    bridge_interface_name: str
+    interface_resource: str
+    vlan_id: str | None
+    ip_pool: IpPool | None
+
+
+def _gather_bridge_interface_definitions(vn: dict[str, Any]) -> list[BridgeInterfaceDefinition]:
+    """Extract bridge interface definitions from a VirtualNetwork."""
+    spec = vn.get("spec") if isinstance(vn, dict) else None
+    if not isinstance(spec, dict):
+        return []
+    bridge_interfaces = spec.get("bridgeInterfaces")
+    if not isinstance(bridge_interfaces, list):
+        return []
+
+    vn_name = vn.get("metadata", {}).get("name", "virtualnetwork")
+    ip_allocators = _build_ip_allocators(vn)
+    definitions: list[BridgeInterfaceDefinition] = []
+
+    for bi_entry in bridge_interfaces:
+        if not isinstance(bi_entry, dict):
+            continue
+        bi_name = bi_entry.get("name") or vn_name
+        bi_spec = bi_entry.get("spec") if isinstance(bi_entry.get("spec"), dict) else {}
+
+        interface_resource = bi_spec.get("interface")
+        if not isinstance(interface_resource, str):
+            continue
+
+        bridge_domain = bi_spec.get("bridgeDomain")
+        vlan_id_raw = bi_spec.get("vlanID") or bi_spec.get("vlanId")
+
+        # Handle "untagged" as no VLAN
+        vlan_id: str | None = None
+        if vlan_id_raw is not None and str(vlan_id_raw).lower() != "untagged":
+            vlan_id = str(vlan_id_raw)
+
+        ip_pool = (
+            ip_allocators.get(bridge_domain)
+            if isinstance(bridge_domain, str)
+            else None
+        )
+
+        definitions.append(
+            BridgeInterfaceDefinition(
+                virtual_network=vn_name,
+                bridge_interface_name=str(bi_name),
+                interface_resource=interface_resource,
+                vlan_id=vlan_id,
+                ip_pool=ip_pool,
+            )
+        )
+    return definitions
+
+
 def _generate_sim_name(interface_name: str) -> str:
     base = interface_name.lower().replace("_", "-")
     if len(base) <= MAX_NAME_LENGTH:
@@ -330,6 +400,142 @@ def _allocate_ip(
     return None, None
 
 
+def _allocate_bridge_interface_ip(
+    definition: BridgeInterfaceDefinition,
+    untagged_allocator: Iterator[str] | None,
+) -> tuple[str | None, str | None]:
+    """Allocate IP address and gateway from bridge interface's IP pool."""
+    if definition.ip_pool is not None:
+        try:
+            return next(definition.ip_pool.addresses), definition.ip_pool.gateway
+        except StopIteration:
+            return None, definition.ip_pool.gateway
+
+    # For untagged interfaces without IP pool, use the untagged allocator
+    if definition.vlan_id is None and untagged_allocator is not None:
+        try:
+            return next(untagged_allocator), None
+        except StopIteration:
+            pass
+
+    return None, None
+
+
+def _update_node_entry(
+    node_entry: dict[str, Any],
+    vlan_id: str | None,
+    ip_address: str | None,
+    gateway: str | None,
+) -> None:
+    """Update a sim node entry with VLAN, IP, and gateway if appropriate."""
+    if vlan_id and (gateway or "vlan" not in node_entry):
+        node_entry["vlan"] = vlan_id
+    if ip_address and (gateway or "ipAddress" not in node_entry):
+        node_entry["ipAddress"] = ip_address
+    if gateway:
+        node_entry["gateway"] = gateway
+
+
+def _get_or_create_node(
+    sim_nodes: dict[str, dict[str, Any]], sim_name: str
+) -> dict[str, Any]:
+    """Get existing node entry or create a new one."""
+    return sim_nodes.setdefault(
+        sim_name,
+        {
+            "name": sim_name,
+            "image": DEFAULT_IMAGE,
+            "type": DEFAULT_NODE_TYPE,
+            "interface": DEFAULT_SIM_INTERFACE,
+        },
+    )
+
+
+def _process_vlan_definitions(
+    vn: dict[str, Any],
+    interfaces: dict[str, dict[str, Any]],
+    sim_nodes: dict[str, dict[str, Any]],
+    attachments: list[AutoAttachment],
+    seen_pairs: set[tuple[str, str]],
+    mac_vlan_allocators: dict[str, Iterator[str]],
+) -> None:
+    """Process selector-based VLAN definitions from a VirtualNetwork."""
+    for definition in _gather_vlan_definitions(vn):
+        matches = _matching_interfaces(definition.selectors, interfaces)
+        for interface_name, interface in matches.items():
+            pair_key = (definition.vlan_name, interface_name)
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            fabric_node, fabric_interface = _extract_fabric_endpoint(interface)
+            if not fabric_node or not fabric_interface:
+                continue
+            sim_name = _generate_sim_name(interface_name)
+            ip_address, gateway = _allocate_ip(definition, mac_vlan_allocators)
+
+            node_entry = _get_or_create_node(sim_nodes, sim_name)
+            _update_node_entry(node_entry, definition.vlan_id, ip_address, gateway)
+
+            attachments.append(
+                AutoAttachment(
+                    virtual_network=definition.virtual_network,
+                    vlan_name=definition.vlan_name,
+                    vlan_id=definition.vlan_id,
+                    interface_name=interface_name,
+                    fabric_node=fabric_node,
+                    fabric_interface=fabric_interface,
+                    sim_name=sim_name,
+                    ip_address=ip_address,
+                    gateway=gateway,
+                )
+            )
+
+
+def _process_bridge_interfaces(
+    vn: dict[str, Any],
+    interfaces: dict[str, dict[str, Any]],
+    sim_nodes: dict[str, dict[str, Any]],
+    attachments: list[AutoAttachment],
+    seen_pairs: set[tuple[str, str]],
+    untagged_allocator: Iterator[str] | None,
+) -> None:
+    """Process direct bridgeInterface definitions from a VirtualNetwork."""
+    for bi_def in _gather_bridge_interface_definitions(vn):
+        interface_name = bi_def.interface_resource
+        interface = interfaces.get(interface_name)
+        if interface is None:
+            continue
+
+        pair_key = (bi_def.bridge_interface_name, interface_name)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+
+        fabric_node, fabric_interface = _extract_fabric_endpoint(interface)
+        if not fabric_node or not fabric_interface:
+            continue
+
+        sim_name = _generate_sim_name(interface_name)
+        ip_address, gateway = _allocate_bridge_interface_ip(bi_def, untagged_allocator)
+
+        node_entry = _get_or_create_node(sim_nodes, sim_name)
+        _update_node_entry(node_entry, bi_def.vlan_id, ip_address, gateway)
+
+        attachments.append(
+            AutoAttachment(
+                virtual_network=bi_def.virtual_network,
+                vlan_name=bi_def.bridge_interface_name,
+                vlan_id=bi_def.vlan_id,
+                interface_name=interface_name,
+                fabric_node=fabric_node,
+                fabric_interface=fabric_interface,
+                sim_name=sim_name,
+                ip_address=ip_address,
+                gateway=gateway,
+            )
+        )
+
+
 def _collect_auto_attachments(
     virtual_networks: list[dict[str, Any]],
     interfaces: dict[str, dict[str, Any]],
@@ -338,50 +544,16 @@ def _collect_auto_attachments(
     sim_nodes: dict[str, dict[str, Any]] = {}
     seen_pairs: set[tuple[str, str]] = set()
     mac_vlan_allocators: dict[str, Iterator[str]] = {}
+    untagged_alloc: Iterator[str] | None = _untagged_allocator()
 
     for vn in virtual_networks:
-        for definition in _gather_vlan_definitions(vn):
-            matches = _matching_interfaces(definition.selectors, interfaces)
-            for interface_name, interface in matches.items():
-                pair_key = (definition.vlan_name, interface_name)
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-                fabric_node, fabric_interface = _extract_fabric_endpoint(interface)
-                if not fabric_node or not fabric_interface:
-                    continue
-                sim_name = _generate_sim_name(interface_name)
-                ip_address, gateway = _allocate_ip(definition, mac_vlan_allocators)
+        _process_vlan_definitions(
+            vn, interfaces, sim_nodes, attachments, seen_pairs, mac_vlan_allocators
+        )
+        _process_bridge_interfaces(
+            vn, interfaces, sim_nodes, attachments, seen_pairs, untagged_alloc
+        )
 
-                node_entry = sim_nodes.setdefault(
-                    sim_name,
-                    {
-                        "name": sim_name,
-                        "image": DEFAULT_IMAGE,
-                        "type": DEFAULT_NODE_TYPE,
-                        "interface": DEFAULT_SIM_INTERFACE,
-                    },
-                )
-                if definition.vlan_id and (gateway or "vlan" not in node_entry):
-                    node_entry["vlan"] = definition.vlan_id
-                if ip_address and (gateway or "ipAddress" not in node_entry):
-                    node_entry["ipAddress"] = ip_address
-                if gateway:
-                    node_entry["gateway"] = gateway
-
-                attachments.append(
-                    AutoAttachment(
-                        virtual_network=definition.virtual_network,
-                        vlan_name=definition.vlan_name,
-                        vlan_id=definition.vlan_id,
-                        interface_name=interface_name,
-                        fabric_node=fabric_node,
-                        fabric_interface=fabric_interface,
-                        sim_name=sim_name,
-                        ip_address=ip_address,
-                        gateway=gateway,
-                    )
-                )
     _apply_primary_config_to_nodes(sim_nodes, attachments)
     return sim_nodes, attachments
 
