@@ -15,6 +15,7 @@ DEFAULT_IMAGE = "ghcr.io/srl-labs/network-multitool:v0.4.1"
 DEFAULT_NODE_TYPE = "Linux"
 DEFAULT_SIM_INTERFACE = "eth1"
 MAX_NAME_LENGTH = 63
+MAX_OCTET_VALUE = 255
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,14 @@ class AutoPlan:
 
 
 @dataclass(frozen=True)
+class IpPool:
+    """IP allocation details sourced from an IRB interface definition."""
+
+    addresses: Iterator[str]
+    gateway: str | None
+
+
+@dataclass(frozen=True)
 class VlanDefinition:
     """Normalised VLAN slice extracted from a VirtualNetwork."""
 
@@ -53,15 +62,7 @@ class VlanDefinition:
     vlan_name: str
     vlan_id: str | None
     selectors: list[str]
-    ip_pool: "IpPool" | None
-
-
-@dataclass(frozen=True)
-class IpPool:
-    """IP allocation details sourced from an IRB interface definition."""
-
-    addresses: Iterator[str]
-    gateway: str | None
+    ip_pool: IpPool | None
 
 
 def _mac_vlan_network(vlan_id: str) -> IPv4Network | None:
@@ -71,7 +72,7 @@ def _mac_vlan_network(vlan_id: str) -> IPv4Network | None:
         return None
     second_octet = 16 + (value // 256)
     third_octet = value % 256
-    if not (0 <= second_octet <= 255 and 0 <= third_octet <= 255):
+    if not (0 <= second_octet <= MAX_OCTET_VALUE and 0 <= third_octet <= MAX_OCTET_VALUE):
         return None
     cidr = f"172.{second_octet}.{third_octet}.0/24"
     return IPv4Network(cidr)
@@ -268,16 +269,22 @@ def _generate_sim_name(interface_name: str) -> str:
     return base[:MAX_NAME_LENGTH]
 
 
-def _merge_attachments(
+def _apply_primary_config_to_nodes(
     sim_nodes: dict[str, dict[str, Any]],
     attachments: list[AutoAttachment],
-) -> list[AutoAttachment]:
+) -> None:
+    """Set node IP/VLAN/gateway from the best attachment per interface.
+
+    When multiple attachments exist for the same interface, picks the one
+    with gateway (preferred) or IP address to configure the node defaults.
+    """
     grouped: dict[str, list[AutoAttachment]] = {}
     for attachment in attachments:
         grouped.setdefault(attachment.interface_name, []).append(attachment)
 
     for entries in grouped.values():
-        entries_sorted = sorted(
+        # Sort to prioritize attachments with gateway, then IP, then by VLAN/VN
+        primary = min(
             entries,
             key=lambda att: (
                 0 if att.gateway else 1,
@@ -286,16 +293,41 @@ def _merge_attachments(
                 att.virtual_network,
             ),
         )
-        primary = entries_sorted[0]
         node_entry = sim_nodes.get(primary.sim_name)
-        if node_entry is not None:
-            if primary.vlan_id and "vlan" not in node_entry:
-                node_entry["vlan"] = primary.vlan_id
-            if primary.ip_address and "ipAddress" not in node_entry:
-                node_entry["ipAddress"] = primary.ip_address
-            if primary.gateway and "gateway" not in node_entry:
-                node_entry["gateway"] = primary.gateway
-    return attachments
+        if node_entry is None:
+            continue
+        if primary.vlan_id and "vlan" not in node_entry:
+            node_entry["vlan"] = primary.vlan_id
+        if primary.ip_address and "ipAddress" not in node_entry:
+            node_entry["ipAddress"] = primary.ip_address
+        if primary.gateway and "gateway" not in node_entry:
+            node_entry["gateway"] = primary.gateway
+
+
+def _allocate_ip(
+    definition: VlanDefinition,
+    mac_vlan_allocators: dict[str, Iterator[str]],
+) -> tuple[str | None, str | None]:
+    """Allocate IP address and gateway from pool or VLAN-based allocation."""
+    if definition.ip_pool is not None:
+        try:
+            return next(definition.ip_pool.addresses), definition.ip_pool.gateway
+        except StopIteration:
+            return None, definition.ip_pool.gateway
+
+    if not definition.vlan_id:
+        return None, None
+
+    allocator = mac_vlan_allocators.get(definition.vlan_id)
+    if allocator is None:
+        allocator = _mac_vlan_allocator(definition.vlan_id)
+        mac_vlan_allocators[definition.vlan_id] = allocator or iter(())
+    if allocator is not None:
+        try:
+            return next(allocator), None
+        except StopIteration:
+            pass
+    return None, None
 
 
 def _collect_auto_attachments(
@@ -319,24 +351,7 @@ def _collect_auto_attachments(
                 if not fabric_node or not fabric_interface:
                     continue
                 sim_name = _generate_sim_name(interface_name)
-                ip_address = None
-                gateway = None
-                if definition.ip_pool is not None:
-                    gateway = definition.ip_pool.gateway
-                    try:
-                        ip_address = next(definition.ip_pool.addresses)
-                    except StopIteration:
-                        ip_address = None
-                elif definition.vlan_id:
-                    allocator = mac_vlan_allocators.get(definition.vlan_id)
-                    if allocator is None:
-                        allocator = _mac_vlan_allocator(definition.vlan_id)
-                        mac_vlan_allocators[definition.vlan_id] = allocator or iter(())
-                    if allocator is not None:
-                        try:
-                            ip_address = next(allocator)
-                        except StopIteration:
-                            ip_address = None
+                ip_address, gateway = _allocate_ip(definition, mac_vlan_allocators)
 
                 node_entry = sim_nodes.setdefault(
                     sim_name,
@@ -367,7 +382,7 @@ def _collect_auto_attachments(
                         gateway=gateway,
                     )
                 )
-    attachments = _merge_attachments(sim_nodes, attachments)
+    _apply_primary_config_to_nodes(sim_nodes, attachments)
     return sim_nodes, attachments
 
 

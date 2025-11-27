@@ -23,6 +23,10 @@ from .specs import (
     read_yaml,
 )
 
+# Constants
+POD_WAIT_TIMEOUT_SECONDS = 180
+LINUX_DEFAULT_PORT = 57400
+
 
 @dataclass(frozen=True)
 class ResourceSummary:
@@ -129,7 +133,7 @@ def _render_simnode(
         "dhcp": {},
     }
     if node.node_type.lower() == "linux":
-        defaults.setdefault("port", 57400)
+        defaults.setdefault("port", LINUX_DEFAULT_PORT)
         defaults.setdefault("serialNumberPath", "")
         defaults.setdefault("versionPath", "")
     for key, value in defaults.items():
@@ -168,56 +172,13 @@ def _render_simnode(
     return manifest, node_config
 
 
-def _render_simlink(
+def _render_link(
     *,
     attachment: AttachmentSpec,
     namespace: str,
+    kind: str,
 ) -> dict[str, object]:
-    link_name = "-".join(
-        (
-            _slugify(attachment.fabric_node),
-            _slugify(attachment.fabric_interface),
-            _slugify(attachment.sim_node),
-        )
-    )
-
-    local_interface_resource = (
-        f"{_slugify(attachment.fabric_node)}-{_slugify(attachment.fabric_interface)}"
-    )
-    sim_interface_resource = (
-        f"{_slugify(attachment.sim_node)}-{_slugify(attachment.sim_interface)}"
-    )
-
-    spec_link = {
-        "local": {
-            "node": attachment.fabric_node,
-            "interface": attachment.fabric_interface,
-            "interfaceResource": local_interface_resource,
-        },
-        "sim": {
-            "node": attachment.sim_node,
-            "interface": attachment.sim_interface,
-            "interfaceResource": sim_interface_resource,
-        },
-    }
-
-    return {
-        "apiVersion": "core.eda.nokia.com/v1",
-        "kind": "SimLink",
-        "metadata": {
-            "name": link_name,
-            "namespace": namespace,
-            "labels": {
-                "eda.nokia.com/simtopology": "true",
-            },
-        },
-        "spec": {
-            "links": [spec_link],
-        },
-    }
-
-
-def _render_topolink(*, attachment: AttachmentSpec, namespace: str) -> dict[str, object]:
+    """Render a SimLink or TopoLink resource."""
     link_name = "-".join(
         (
             _slugify(attachment.fabric_node),
@@ -233,33 +194,39 @@ def _render_topolink(*, attachment: AttachmentSpec, namespace: str) -> dict[str,
         f"{_slugify(attachment.sim_node)}-{_slugify(attachment.sim_interface)}"
     )
 
+    labels: dict[str, str] = {"eda.nokia.com/simtopology": "true"}
+    remote_key = "sim"
+
+    if kind == "TopoLink":
+        labels["eda.nokia.com/role"] = "edge"
+        remote_key = "remote"
+
+    link_spec: dict[str, object] = {
+        "local": {
+            "node": attachment.fabric_node,
+            "interface": attachment.fabric_interface,
+            "interfaceResource": local_interface_resource,
+        },
+        remote_key: {
+            "node": attachment.sim_node,
+            "interface": attachment.sim_interface,
+            "interfaceResource": remote_interface_resource,
+        },
+    }
+
+    if kind == "TopoLink":
+        link_spec["type"] = "edge"
+
     return {
         "apiVersion": "core.eda.nokia.com/v1",
-        "kind": "TopoLink",
+        "kind": kind,
         "metadata": {
             "name": link_name,
             "namespace": namespace,
-            "labels": {
-                "eda.nokia.com/role": "edge",
-                "eda.nokia.com/simtopology": "true",
-            },
+            "labels": labels,
         },
         "spec": {
-            "links": [
-                {
-                    "type": "edge",
-                    "local": {
-                        "node": attachment.fabric_node,
-                        "interface": attachment.fabric_interface,
-                        "interfaceResource": local_interface_resource,
-                    },
-                    "remote": {
-                        "node": attachment.sim_node,
-                        "interface": attachment.sim_interface,
-                        "interfaceResource": remote_interface_resource,
-                    },
-                }
-            ],
+            "links": [link_spec],
         },
     }
 
@@ -294,7 +261,7 @@ def _render_bundle(spec: SimulationSpec, *, namespace: str) -> RenderedBundle:
         if config is not None:
             base_node_configs.append(config)
 
-    seen_simlink_pairs: set[tuple[str, str, str, str]] = set()
+    seen_link_pairs: set[tuple[str, str, str, str]] = set()
 
     for attachment in spec.attachments:
         pair = (
@@ -303,33 +270,18 @@ def _render_bundle(spec: SimulationSpec, *, namespace: str) -> RenderedBundle:
             attachment.sim_node,
             attachment.sim_interface,
         )
-        if pair not in seen_simlink_pairs:
-            seen_simlink_pairs.add(pair)
-            simlink_manifest = _render_simlink(
-                attachment=attachment,
-                namespace=namespace,
-            )
-            documents.append(yaml.safe_dump(simlink_manifest, sort_keys=False).rstrip())
-            summaries.append(
-                ResourceSummary(kind="SimLink", name=simlink_manifest["metadata"]["name"])
-            )
-
-    seen_topo_pairs: set[tuple[str, str, str, str]] = set()
-
-    for attachment in spec.attachments:
-        pair = (
-            attachment.fabric_node,
-            attachment.fabric_interface,
-            attachment.sim_node,
-            attachment.sim_interface,
-        )
-        if pair not in seen_topo_pairs:
-            seen_topo_pairs.add(pair)
-            topolink_manifest = _render_topolink(attachment=attachment, namespace=namespace)
-            documents.append(yaml.safe_dump(topolink_manifest, sort_keys=False).rstrip())
-            summaries.append(
-                ResourceSummary(kind="TopoLink", name=topolink_manifest["metadata"]["name"])
-            )
+        if pair not in seen_link_pairs:
+            seen_link_pairs.add(pair)
+            for kind in ("SimLink", "TopoLink"):
+                manifest = _render_link(
+                    attachment=attachment,
+                    namespace=namespace,
+                    kind=kind,
+                )
+                documents.append(yaml.safe_dump(manifest, sort_keys=False).rstrip())
+                summaries.append(
+                    ResourceSummary(kind=kind, name=manifest["metadata"]["name"])
+                )
 
         if attachment.ip_address:
             attachment_node_configs.append(
@@ -383,7 +335,7 @@ def _run_etc(command: Iterable[str], *, debug: bool) -> str:
 
 def _wait_for_sim_pod(core_ns: str, sim_node: str, *, debug: bool) -> str:
     selector = f"cx-pod-name={sim_node}"
-    deadline = time.time() + 180
+    deadline = time.time() + POD_WAIT_TIMEOUT_SECONDS
     pod_name = ""
     while time.time() < deadline:
         try:
@@ -474,7 +426,7 @@ def _configure_linux_interfaces(
             command_str += (
                 f" && ip route replace default via {config.gateway} dev {route_iface}"
             )
-        deadline = time.time() + 180
+        deadline = time.time() + POD_WAIT_TIMEOUT_SECONDS
         while True:
             try:
                 run_command(
@@ -544,6 +496,24 @@ def _dump_simulation_state(namespace: str) -> None:
         typer.echo(f"Debug: {' '.join(cmd)}\n{output or '<no output>'}")
 
 
+def _load_spec(
+    sim_spec_file: Path | None,
+    raw_spec: Mapping[str, Any] | None,
+    context: str = "",
+) -> Mapping[str, Any]:
+    """Load simulation spec from file or use provided raw spec."""
+    if sim_spec_file is not None:
+        typer.echo(f"Loading simulation spec from {sim_spec_file}")
+        return read_yaml(sim_spec_file)
+    if raw_spec is not None:
+        msg = "Using auto-generated simulation spec"
+        if context:
+            msg += f" {context}"
+        typer.echo(msg)
+        return raw_spec
+    raise SpecError("Simulation spec is required")  # pragma: no cover
+
+
 def _verify_cleanup(namespace: str, summaries: Iterable[ResourceSummary]) -> None:
     kind_to_resource = {
         "SimNode": "simnode",
@@ -578,15 +548,8 @@ def apply_simulation(
     emit_crds: Path | None,
     debug: bool,
 ) -> None:
-    if sim_spec_file is not None:
-        typer.echo(f"Loading simulation spec from {sim_spec_file}")
-        raw_spec = read_yaml(sim_spec_file)
-    elif raw_spec is not None:
-        typer.echo("Using auto-generated simulation spec")
-    else:  # pragma: no cover - defensive guard
-        raise SpecError("Simulation spec is required")
-
-    simulation_spec = parse_simulation_spec(raw_spec)
+    loaded_spec = _load_spec(sim_spec_file, raw_spec)
+    simulation_spec = parse_simulation_spec(loaded_spec)
     bundle = _render_bundle(simulation_spec, namespace=topo_ns)
 
     if debug:
@@ -634,14 +597,8 @@ def remove_simulation(
     debug: bool,
 ) -> None:
     del core_ns  # core namespace is unused during deletion but kept for CLI symmetry.
-    if sim_spec_file is not None:
-        typer.echo(f"Loading simulation spec from {sim_spec_file}")
-        raw_spec = read_yaml(sim_spec_file)
-    elif raw_spec is not None:
-        typer.echo("Using auto-generated simulation spec for deletion")
-    else:  # pragma: no cover - defensive guard
-        raise SpecError("Simulation spec is required")
-    simulation_spec = parse_simulation_spec(raw_spec)
+    loaded_spec = _load_spec(sim_spec_file, raw_spec, context="for deletion")
+    simulation_spec = parse_simulation_spec(loaded_spec)
     bundle = _render_bundle(simulation_spec, namespace=topo_ns)
 
     if debug:
@@ -672,15 +629,8 @@ def create_crds(
     output: Path,
 ) -> None:
     """Generate simulation CRDs and write them to a file without applying."""
-    if sim_spec_file is not None:
-        typer.echo(f"Loading simulation spec from {sim_spec_file}")
-        raw_spec = read_yaml(sim_spec_file)
-    elif raw_spec is not None:
-        typer.echo("Using auto-generated simulation spec")
-    else:  # pragma: no cover - defensive guard
-        raise SpecError("Simulation spec is required")
-
-    simulation_spec = parse_simulation_spec(raw_spec)
+    loaded_spec = _load_spec(sim_spec_file, raw_spec)
+    simulation_spec = parse_simulation_spec(loaded_spec)
     bundle = _render_bundle(simulation_spec, namespace=topo_ns)
 
     _write_manifest(bundle.manifest_text, target=output)

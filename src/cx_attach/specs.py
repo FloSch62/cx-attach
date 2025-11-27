@@ -11,11 +11,9 @@ import yaml
 
 SIMNODE_ALLOWED_FIELDS = {
     "component",
-    "containerImage",
     "dhcp",
     "imagePullSecret",
     "license",
-    "operatingSystem",
     "platform",
     "platformPath",
     "port",
@@ -24,6 +22,8 @@ SIMNODE_ALLOWED_FIELDS = {
     "versionMatch",
     "versionPath",
 }
+# Note: containerImage and operatingSystem are excluded as they're
+# always set from the spec's 'image' and 'type' fields respectively.
 
 
 @dataclass(frozen=True)
