@@ -1,189 +1,215 @@
-# CX Attach Utility
+# CX Attach
 
-<p align="center">
-  Render and manage EDA simulation CRDs with a single CLI.
-</p>
+CLI tool for rendering and managing EDA simulation CRDs.
 
-`cx-attach` turns a compact simulation spec into the full set of
-`SimNode`, `SimLink`, and edge `TopoLink` resources that EDA expects. When no
-spec is provided, it derives the necessary attachments directly from
-`VirtualNetwork` and `Interface` resources (macvrfs / ipvrfs, selectors,
-auto-assigned IP pools). It renders the manifests locally, applies them
-transactionally via the [ETC script](https://github.com/eda-labs/etc-script),
-waits for the backing pods and finalises their VLAN/IP configuration. Teardown
-follows the same path in reverse with `etc delete`.
+`cx-attach` turns a compact simulation spec into the full set of `SimNode`, `SimLink`, and edge `TopoLink` resources that EDA expects. When no spec is provided, it derives the necessary attachments directly from `VirtualNetwork` and `Interface` resources (macvrfs/ipvrfs, selectors, auto-assigned IP pools).
 
-## Overview
+## Features
 
-Running ad-hoc simulations usually means juggling YAML, `kubectl apply`, and a
-few manual `exec` calls. This CLI streamlines the workflow:
-
-1. Read the simplified spec (`simNodes`, `topology`) from disk.
-2. Generate a multi-document YAML containing all required CRDs.
-3. Call `etc apply` (dry-run first, then real apply) to create/update resources.
-4. Wait for simulation pods (`cx-pod-name=<SimNode>`) to become Ready.
-5. Configure VLAN/IP information inside each pod and optionally dump state for
-   debugging.
-6. Re-render the same bundle for `etc delete` when it is time to tear everything
-   down.
+- **Spec-based**: Provide a simplified YAML spec and let the CLI generate all required CRDs
+- **Auto-discovery**: Omit the spec to automatically synthesize from cluster resources
+- **Transactional**: Uses ETC script for atomic apply/delete operations
+- **Post-configuration**: Automatically configures VLAN/IP inside simulation pods
 
 ## Prerequisites
 
-- **CLI runtime**
-  - Python 3.11+ (managed automatically when using `uv`).
-  - [`uv`](https://docs.astral.sh/uv/) available on your `PATH`.
-- **Cluster access**
-  - `kubectl` configured for the target cluster and reachable API server.
-- **EDA specifics**
-  - The ETC helper installed locally:
-    ```bash
-    curl -o etc https://raw.githubusercontent.com/eda-labs/etc-script/refs/heads/main/etc.sh
-    chmod +x etc
-    sudo mv etc /usr/local/bin/etc
-    ```
-  - A healthy `eda-toolbox` pod in the control namespace handling `etc` calls.
+- Python 3.11+
+- [`uv`](https://docs.astral.sh/uv/) for dependency management
+- `kubectl` configured for the target cluster
+- ETC helper script:
+  ```bash
+  curl -o etc https://raw.githubusercontent.com/eda-labs/etc-script/refs/heads/main/etc.sh
+  chmod +x etc && sudo mv etc /usr/local/bin/etc
+  ```
 
 ## Installation
 
-> [!TIP]
-> **Why uv?** `uv` handles Python versions, dependency resolution, and
-> virtualenv management in one concise command.
-
-1. Synchronise dependencies:
-   ```bash
-   uv sync
-   ```
-2. Use `uv run` for all invocations so you never have to activate a venv
-   manually.
+```bash
+uv sync
+```
 
 ## Usage
 
-Both entry points `cx-attach` and `cx_attach` are exposed. Prefix each invocation
-with `uv run`:
-
 ```bash
-uv run cx_attach apply --debug                 # auto-generate from VirtualNetwork/Interface resources
-uv run cx_attach apply --spec examples/demo_sim2.yaml
-uv run cx_attach apply --spec examples/demo_sim2.yaml --emit-crds /tmp/sim.yaml
-uv run cx_attach remove                       # auto-generate matching removal bundle
-uv run cx_attach remove --spec examples/demo_sim2.yaml
+# Apply simulation from spec file
+uv run cx-attach apply --spec examples/demo_sim2.yaml
+
+# Apply with auto-discovery from VirtualNetwork/Interface resources
+uv run cx-attach apply
+
+# Generate CRDs to file without applying
+uv run cx-attach create-crds --output sim.yaml
+uv run cx-attach create-crds --spec examples/demo_sim2.yaml --output sim.yaml
+
+# Remove simulation resources
+uv run cx-attach remove --spec examples/demo_sim2.yaml
+uv run cx-attach remove  # auto-discovery mode
+
+# Use a custom namespace (default is 'eda')
+uv run cx-attach apply -n my-namespace
+uv run cx-attach create-crds -n my-namespace --output sim.yaml
+uv run cx-attach remove -n my-namespace
 ```
 
-### Common options
-
-| Option | Required | Default | Description |
-|--------|----------|---------|-------------|
-| `--spec`, `-s` | No | auto | Path to the simplified simulation spec; omit to synthesise from `VirtualNetwork` / `Interface` |
-| `--emit-crds` | No | temp file | Persist the rendered CRDs to a path for inspection |
-| `--topology-namespace`, `-n` | No | `eda` | Namespace for `SimNode`/`SimLink`/`TopoLink` resources (`TOPO_NS`) |
-| `--core-namespace`, `-c` | No | `eda-system` | Namespace containing the simulation pods (`CORE_NS`) |
-| `--debug` | No | `False` | Print the generated YAML, ETC dry-run output, and extra `kubectl` dumps |
-
-The environment variables `TOPO_NS` and `CORE_NS` provide the same overrides as
-the matching options.
+## Commands
 
 ### `apply`
 
-1. Renders `SimNode`, `SimLink`, and `TopoLink` manifests into a single
-   multi-document YAML (written to `/tmp/cx-attach-*.yaml` unless `--emit-crds`
-   is provided).
-2. Executes `etc apply -f <file> --dry-run` and aborts if validation fails.
-3. Executes `etc apply -f <file>` and reports the created/updated resources.
-4. Waits for every simulation pod and configures VLAN/IP data via `kubectl
-   exec`.
-5. When `--debug` is set, prints the manifest, ETC output, and
-   `kubectl get simnodes/simlinks` snapshots.
+Creates simulation resources and configures pods.
+
+```bash
+uv run cx-attach apply [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--spec`, `-s` | auto | Path to simulation spec YAML |
+| `--emit-crds` | - | Persist generated CRDs to file |
+| `--topology-namespace`, `-n` | `eda` | Namespace for CRDs |
+| `--core-namespace`, `-c` | `eda-system` | Namespace for simulation pods |
+| `--debug` | `false` | Verbose output |
+
+### `create-crds`
+
+Generates CRDs to a file without applying them.
+
+```bash
+uv run cx-attach create-crds --output FILE [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--output`, `-o` | *required* | Output file path |
+| `--spec`, `-s` | auto | Path to simulation spec YAML |
+| `--topology-namespace`, `-n` | `eda` | Namespace for CRDs |
 
 ### `remove`
 
-1. Re-renders the same manifest from the spec.
-2. Executes `etc delete -f <file> --dry-run` followed by the real delete.
-3. Checks for leftover resources labelled `eda.nokia.com/simtopology=true` and
-   warns if they remain.
-4. The `--debug` flag triggers the same inspection helpers as `apply`.
+Deletes simulation resources.
 
-## Simulation spec format
+```bash
+uv run cx-attach remove [OPTIONS]
+```
 
-The CLI accepts either the concise structure below or the full `items/spec`
-layout used by EDA. Keys `node`/`interface` describe the fabric side, while
-`simNode`/`simNodeInterface` identify the simulation containers.
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--spec`, `-s` | auto | Path to simulation spec YAML |
+| `--topology-namespace`, `-n` | `eda` | Namespace for CRDs |
+| `--core-namespace`, `-c` | `eda-system` | Namespace for simulation pods |
+| `--debug` | `false` | Verbose output |
+
+## Simulation Spec Format
 
 ```yaml
 simNodes:
-  - name: edge-server
+  - name: server1
     image: ghcr.io/srl-labs/network-multitool:v0.4.1
     type: Linux
     ipAddress: 10.10.0.11/24
     vlan: 1001
-  - name: test-client
-    image: ghcr.io/srl-labs/network-multitool:v0.4.1
-    type: Linux
-    ipAddress: 10.10.0.12/24
-    vlan: 1001
+    interface: eth1
 
 topology:
   - node: leaf1
     interface: ethernet-1-1
-    simNode: edge-server
-    simNodeInterface: eth1
-  - node: leaf2
-    interface: ethernet-1-1
-    simNode: test-client
+    simNode: server1
     simNodeInterface: eth1
 ```
 
-Per-node values such as `ipAddress` and `vlan` are consumed to configure the
-pods after they start; the CRDs themselves stay minimal and contain only the
-fields accepted by the official schema (`containerImage`, `operatingSystem`,
-optionally `platform`, `version`, `dhcp`, …). Attachments may provide a `vlan`
-override that is also applied during the post-configuration step. When no spec
-is supplied, the CLI gathers VLAN selectors from `VirtualNetwork` resources,
-matches them against `Interface` labels, and allocates IPs from the corresponding
-IRB pools. Multiple VLANs per leaf interface are rendered as individual
-`SimLink`/`TopoLink` documents referencing the same simulation node (e.g.
-`server1`).
+### SimNode Fields
 
-### Auto-generated specs
+| Field | Required | Description |
+|-------|----------|-------------|
+| `name` | Yes | Unique node identifier |
+| `image` | Yes | Container image |
+| `type` | No | OS type (default: `Linux`) |
+| `ipAddress` | No | IP to configure in pod |
+| `vlan` | No | VLAN ID for subinterface |
+| `interface` | No | Interface name in pod |
+| `gateway` | No | Default gateway |
 
-Running `cx_attach apply` without `--spec` inspects the target namespace for
-`VirtualNetwork` custom resources and their referenced `Interface` objects:
+### Topology Fields
 
-- Each `interfaceSelector` (e.g. `eda.nokia.com/macvrf1001`) is matched against
-  interface labels to find leaf-facing ports.
-- When an IRB IP pool is available, the allocator hands out one address per
-  leaf interface (skipping the gateway).
-- Every unique fabric interface maps to a single simulation node (`server1`,
-  `server2`, …), even if multiple VLANs land on it. The VLANs become separate
-  `SimLink` / `TopoLink` attachments referencing the same node.
+| Field | Required | Description |
+|-------|----------|-------------|
+| `node` | Yes | Fabric node name |
+| `interface` | Yes | Fabric interface |
+| `simNode` | Yes | Target simulation node |
+| `simNodeInterface` | Yes | Interface in sim node |
+| `vlan` | No | VLAN override |
+| `ipAddress` | No | IP override |
+| `gateway` | No | Gateway override |
 
-The auto-generated spec is fed straight into ETC; pass `--debug` to inspect the
-rendered YAML or `--emit-crds` to persist it.
+## Auto-Discovery Mode
 
-## Typical workflow
+When `--spec` is omitted, the CLI:
 
-1. Edit the simulation spec (`examples/demo_sim2.yaml` is a good starting
-   template).
-2. Export `TOPO_NS`/`CORE_NS` (or pass the CLI options).
-3. Run `uv run cx_attach apply --spec <file>` and monitor the ETC dry-run logs.
-4. Use `kubectl get simnodes -n "$TOPO_NS" -o wide` to inspect the CRDs if
-   needed.
-5. Once the test is complete, run `uv run cx_attach remove --spec <file>` to
-   delete the resources atomically.
+1. Queries `VirtualNetwork` resources for VLAN selectors
+2. Matches selectors against `Interface` labels
+3. Allocates IPs from IRB pools (skipping gateway)
+4. Creates one simulation node per unique fabric interface
+5. Generates `SimLink`/`TopoLink` for each VLAN attachment
 
-## Inspecting cluster state
+## Custom Namespaces
+
+By default, resources are created in the `eda` namespace. Use `--topology-namespace` / `-n` to target a different namespace:
 
 ```bash
-kubectl -n "$TOPO_NS" get simnodes -o wide
-kubectl -n "$TOPO_NS" get simlinks -o yaml
-kubectl -n "$TOPO_NS" get topolinks -l eda.nokia.com/simtopology=true -o yaml
-kubectl -n "$CORE_NS" get pods -l cx-pod-name
+# Auto-discovery from custom namespace
+uv run cx-attach apply -n my-namespace
+
+# Spec-based with custom namespace
+uv run cx-attach apply -n my-namespace --spec my-spec.yaml
+
+# Generate CRDs for custom namespace
+uv run cx-attach create-crds -n my-namespace --output sim.yaml
+
+# Remove from custom namespace
+uv run cx-attach remove -n my-namespace
 ```
 
-Need a deeper explanation of the generated artefacts? Have a look at
-`docs/demo_sim2_ablauf.md` for the end-to-end rundown.
+Both auto-discovery and CRD generation respect this option:
+- **Auto-discovery**: Queries `VirtualNetwork` and `Interface` resources from the specified namespace
+- **CRD generation**: Sets `metadata.namespace` in all generated resources
+
+You can also set the `TOPO_NS` environment variable:
+
+```bash
+export TOPO_NS=my-namespace
+uv run cx-attach apply  # uses my-namespace
+```
+
+## Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `TOPO_NS` | Default topology namespace |
+| `CORE_NS` | Default core namespace |
+
+## Inspecting Cluster State
+
+```bash
+kubectl -n eda get simnodes -o wide
+kubectl -n eda get simlinks -o yaml
+kubectl -n eda get topolinks -l eda.nokia.com/simtopology=true
+kubectl -n eda-system get pods -l cx-pod-name
+```
 
 ## Development
 
 ```bash
-uv run ruff check .
+# Install dev dependencies
+uv sync
+
+# Run tests
+uv run pytest -v
+
+# Lint
+uv run ruff check src/
+
+# Type check
+uv run mypy src/
+
+# Format
+uv run ruff format src/
 ```

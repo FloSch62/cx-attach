@@ -56,7 +56,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]  # Allow unused imports in __init__.py
-"tests/**/*.py" = ["B008"]  # Allow function calls in argument defaults for tests
+"tests/**/*.py" = ["B008", "PLR2004"]  # Allow function calls in defaults and magic values in tests
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"
