@@ -49,6 +49,10 @@ uv run cx-attach remove  # auto-discovery mode
 uv run cx-attach ping
 uv run cx-attach ping -n my-namespace --debug
 
+# Run iperf3 bandwidth tests between servers
+uv run cx-attach iperf
+uv run cx-attach iperf -b 10M -t 30  # 10 Mbps for 30 seconds
+
 # Use a custom namespace (default is 'eda')
 uv run cx-attach apply -n my-namespace
 uv run cx-attach create-crds -n my-namespace --output sim.yaml
@@ -135,6 +139,45 @@ Testing subnet 192.168.0.0/24:
 
 ==================================================
 All 6 ping tests PASSED
+```
+
+Exit code is `1` if any test fails, making it suitable for CI/CD pipelines.
+
+### `iperf`
+
+Runs iperf3 bandwidth tests between simulation servers to measure throughput.
+
+```bash
+uv run cx-attach iperf [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--topology-namespace`, `-n` | `eda` | Namespace containing simulation resources |
+| `--core-namespace`, `-c` | `eda-system` | Namespace hosting simulation pods |
+| `--bandwidth`, `-b` | `1M` | Target bandwidth (e.g., 1M, 10M, 100K) |
+| `--duration`, `-t` | `10` | Test duration in seconds |
+| `--debug` | `false` | Verbose output showing discovered interfaces |
+
+The command:
+1. Discovers all simulation server pods in the namespace
+2. Detects configured interfaces and their IPs (VLAN subinterfaces and untagged)
+3. Groups servers by subnet
+4. Runs iperf3 tests in parallel (across sources, sequential within same source)
+5. Reports pass/fail with bandwidth, transfer size, and duration
+
+Example output:
+```
+Testing subnet 10.20.1.0/24:
+  server1 (10.20.1.1) -> server5 (10.20.1.2) (VLAN 201)
+    [PASS] 1.05 Mbps, 1.31 MB in 10.0s
+
+Testing subnet 192.168.0.0/24:
+  server2 (192.168.0.1) -> server4 (192.168.0.2)
+    [PASS] 1.05 Mbps, 1.31 MB in 10.0s
+
+==================================================
+All 6 iperf tests PASSED
 ```
 
 Exit code is `1` if any test fails, making it suitable for CI/CD pipelines.
