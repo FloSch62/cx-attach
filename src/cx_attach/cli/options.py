@@ -56,6 +56,19 @@ EmitCrdsOption = Annotated[
     ),
 ]
 
+OutputOption = Annotated[
+    Path,
+    typer.Option(
+        "--output",
+        "-o",
+        file_okay=True,
+        dir_okay=False,
+        writable=True,
+        resolve_path=True,
+        help="Path to write the generated CRDs.",
+    ),
+]
+
 DebugOption = Annotated[
     bool,
     typer.Option(
@@ -72,6 +85,7 @@ __all__ = [
     "CoreNamespaceOption",
     "DebugOption",
     "EmitCrdsOption",
+    "OutputOption",
     "SpecOption",
     "TopologyNamespaceOption",
 ]

@@ -667,7 +667,36 @@ def remove_simulation(
     _verify_cleanup(topo_ns, bundle.summaries)
 
 
+def create_crds(
+    *,
+    sim_spec_file: Path | None,
+    raw_spec: Mapping[str, Any] | None,
+    topo_ns: str,
+    output: Path,
+) -> None:
+    """Generate simulation CRDs and write them to a file without applying."""
+    if sim_spec_file is not None:
+        typer.echo(f"Loading simulation spec from {sim_spec_file}")
+        raw_spec = read_yaml(sim_spec_file)
+    elif raw_spec is not None:
+        typer.echo("Using auto-generated simulation spec")
+    else:  # pragma: no cover - defensive guard
+        raise SpecError("Simulation spec is required")
+
+    simulation_spec = parse_simulation_spec(raw_spec)
+    bundle = _render_bundle(simulation_spec, namespace=topo_ns)
+
+    _write_manifest(bundle.manifest_text, target=output)
+    typer.echo(f"CRDs written to {output}")
+
+    grouped = _group_summaries(bundle.summaries)
+    typer.echo("Generated resources:")
+    for kind, names in grouped.items():
+        typer.echo(f"  {kind}: {', '.join(names)}")
+
+
 __all__ = [
     "apply_simulation",
+    "create_crds",
     "remove_simulation",
 ]
