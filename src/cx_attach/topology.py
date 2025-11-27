@@ -173,32 +173,19 @@ def _render_simlink(
     attachment: AttachmentSpec,
     namespace: str,
 ) -> dict[str, object]:
-    link_name_parts = [
-        _slugify(attachment.fabric_node),
-        _slugify(attachment.fabric_interface),
-        _slugify(attachment.sim_node),
-    ]
-    if attachment.vlan:
-        link_name_parts.append(_slugify(attachment.vlan))
-    link_name = "-".join(link_name_parts)
-
-    local_interface_resource = "-".join(
-        part
-        for part in (
+    link_name = "-".join(
+        (
             _slugify(attachment.fabric_node),
             _slugify(attachment.fabric_interface),
-            _slugify(attachment.vlan) if attachment.vlan else None,
-        )
-        if part
-    )
-    sim_interface_resource = "-".join(
-        part
-        for part in (
             _slugify(attachment.sim_node),
-            _slugify(attachment.sim_interface),
-            _slugify(attachment.vlan) if attachment.vlan else None,
         )
-        if part
+    )
+
+    local_interface_resource = (
+        f"{_slugify(attachment.fabric_node)}-{_slugify(attachment.fabric_interface)}"
+    )
+    sim_interface_resource = (
+        f"{_slugify(attachment.sim_node)}-{_slugify(attachment.sim_interface)}"
     )
 
     spec_link = {
@@ -307,15 +294,25 @@ def _render_bundle(spec: SimulationSpec, *, namespace: str) -> RenderedBundle:
         if config is not None:
             base_node_configs.append(config)
 
+    seen_simlink_pairs: set[tuple[str, str, str, str]] = set()
+
     for attachment in spec.attachments:
-        simlink_manifest = _render_simlink(
-            attachment=attachment,
-            namespace=namespace,
+        pair = (
+            attachment.fabric_node,
+            attachment.fabric_interface,
+            attachment.sim_node,
+            attachment.sim_interface,
         )
-        documents.append(yaml.safe_dump(simlink_manifest, sort_keys=False).rstrip())
-        summaries.append(
-            ResourceSummary(kind="SimLink", name=simlink_manifest["metadata"]["name"])
-        )
+        if pair not in seen_simlink_pairs:
+            seen_simlink_pairs.add(pair)
+            simlink_manifest = _render_simlink(
+                attachment=attachment,
+                namespace=namespace,
+            )
+            documents.append(yaml.safe_dump(simlink_manifest, sort_keys=False).rstrip())
+            summaries.append(
+                ResourceSummary(kind="SimLink", name=simlink_manifest["metadata"]["name"])
+            )
 
     seen_topo_pairs: set[tuple[str, str, str, str]] = set()
 
